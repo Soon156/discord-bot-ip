@@ -95,6 +95,25 @@ docker load -i server-manager-bot.tar   # on target
 └─────────────────────────────────────┘
 ```
 
+## Docker networking pitfall
+
+**`127.0.0.1` is NOT the host from inside a container.** The bot runs in its own container, so `127.0.0.1` resolves to the *container's* loopback — not the Docker host's. If you set `DEFAULT_HOST=127.0.0.1`, port checks and SLP queries will silently fail.
+
+Use **`host.docker.internal`** instead. This is built into Docker Desktop (Mac/Windows). On Linux, add the host-gateway mapping in `docker-compose.yml`:
+
+```yaml
+services:
+  server-bot:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
+
+Your `.env` should use:
+
+```env
+DEFAULT_HOST=host.docker.internal
+```
+
 ## Env reference
 
 | Variable | Default | Description |
