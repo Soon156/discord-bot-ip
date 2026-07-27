@@ -1,0 +1,22 @@
+# docker-compose.yml — pull pre-built image from GHCR
+#
+# Usage:
+#   1. cp .env.example .env   # edit with your token, channel, servers
+#   2. docker compose up -d
+#
+# No build step. Image auto-published on release tags.
+
+services:
+  minecraft-discord-bot:
+    image: ghcr.io/soon156/minecraft-discord-bot:latest
+    container_name: minecraft-discord-bot
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
