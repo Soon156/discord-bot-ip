@@ -1,12 +1,12 @@
-version: "3.9"
-
 services:
-  ip-watcher:
-    image: ip-watcher-bot
+  server-bot:
+    image: server-manager-bot
     build: .
-    container_name: ip-watcher
+    container_name: server-manager-bot
     restart: unless-stopped
     env_file:
-      - .env # pulls in DISCORD_TOKEN, NOTIFY_CHANNEL_ID, etc.
+      - .env
     volumes:
-      - ./data:/app/data # persists last_ip.txt
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

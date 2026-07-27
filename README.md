@@ -1,0 +1,110 @@
+# Server Manager Bot
+
+Discord bot for managing Docker containers — start, stop, restart, status, and crash notifications. Fully env-configurable. No hardcoded server names.
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `!start [name]` | Start a container and wait until it's ready (port + optional log pattern) |
+| `!stop [name]` | Gracefully stop a container |
+| `!restart [name]` | Stop then start |
+| `!status [name]` | Show state, port status, uptime (or all servers if no name) |
+| `!servers` | List all managed containers |
+
+If only **one** server is in `SERVERS`, the `[name]` argument is optional.
+
+## Background monitoring
+
+- **Crash detection** — if a container was running and exits with a non-zero code, the bot posts a 🔴 alert.
+- **External startup** — if a container starts outside the bot, it posts a 🟢 notification.
+
+Polls every `CHECK_INTERVAL` seconds (default: 10s).
+
+## Setup
+
+### 1. Create `.env`
+
+```bash
+cp .env.example .env
+```
+
+Fill in your values:
+
+```env
+DISCORD_TOKEN=your_bot_token_here
+NOTIFY_CHANNEL_ID=1234567890123456789
+
+SERVERS=cobbleverse,minecraft
+DEFAULT_HOST=127.0.0.1
+
+SERVER_COBBLEVERSE_PORT=25566
+SERVER_COBBLEVERSE_STARTUP_PATTERN=Done \([0-9.]+s\)!
+
+SERVER_MINECRAFT_PORT=25565
+SERVER_MINECRAFT_STARTUP_PATTERN=Done \([0-9.]+s\)!
+
+CHECK_INTERVAL=10
+STARTUP_TIMEOUT=120
+STOP_TIMEOUT=30
+```
+
+### 2. Get a Discord bot token
+
+1. Go to https://discord.com/developers/applications
+2. Create a New Application → name it
+3. Go to **Bot** → **Add Bot**
+4. Copy the token → paste into `DISCORD_TOKEN`
+5. Enable **Message Content Intent**
+6. Under **OAuth2 → URL Generator**, select `bot` + `Send Messages`, use the generated URL to invite the bot
+
+### 3. Get the channel ID
+
+Enable Developer Mode in Discord (Settings → App Settings → Advanced), then right-click the target channel → **Copy Channel ID**.
+
+### 4. Build & run
+
+```bash
+docker compose up -d --build
+```
+
+### Export for another machine
+
+```bash
+docker save server-manager-bot -o server-manager-bot.tar
+docker load -i server-manager-bot.tar   # on target
+```
+
+## Architecture
+
+```
+┌─────────────────────────────────────┐
+│            Docker Host              │
+│                                     │
+│  ┌──────────────────────┐           │
+│  │  server-manager-bot  │           │
+│  │  (python + discord)  │──docker───│── sock ──┐
+│  └──────────────────────┘  SDK      │          │
+│                                     │          │
+│  ┌──────────┐  ┌──────────┐        │    starts/stops
+│  │cobbleverse│  │minecraft │        │◄────────┘
+│  │ :25566   │  │ :25565   │        │
+│  └──────────┘  └──────────┘        │
+└─────────────────────────────────────┘
+```
+
+## Env reference
+
+| Variable | Default | Description |
+|---|---|---|
+| `DISCORD_TOKEN` | *required* | Bot token from Discord Developer Portal |
+| `NOTIFY_CHANNEL_ID` | *required* | Discord channel ID for notifications |
+| `SERVERS` | *required* | Comma-separated container names (e.g. `cobbleverse,minecraft`) |
+| `DEFAULT_HOST` | `127.0.0.1` | Fallback host for port checks |
+| `DEFAULT_PORT` | `25565` | Fallback port for port checks |
+| `SERVER_<NAME>_HOST` | `DEFAULT_HOST` | Per-server host override |
+| `SERVER_<NAME>_PORT` | `DEFAULT_PORT` | Per-server port override |
+| `SERVER_<NAME>_STARTUP_PATTERN` | *none* | Regex to confirm server is "ready" in logs |
+| `CHECK_INTERVAL` | `10` | Seconds between state polls |
+| `STARTUP_TIMEOUT` | `120` | Max seconds to wait for startup |
+| `STOP_TIMEOUT` | `30` | Seconds before forceful stop |
