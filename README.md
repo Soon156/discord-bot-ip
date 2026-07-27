@@ -10,7 +10,7 @@ Discord bot for managing Docker containers — start, stop, restart, status, and
 | `!stop [name]` | Gracefully stop a container |
 | `!restart [name]` | Stop then start |
 | `!status [name]` | Show state, port status, uptime (or all servers if no name) |
-| `!servers` | List all managed containers |
+| `!servers` | List all containers with player counts & auto-shutdown status |
 
 If only **one** server is in `SERVERS`, the `[name]` argument is optional.
 
@@ -20,6 +20,8 @@ If only **one** server is in `SERVERS`, the `[name]` argument is optional.
 - **External startup** — if a container starts outside the bot, it posts a 🟢 notification.
 
 Polls every `CHECK_INTERVAL` seconds (default: 10s).
+
+- **Auto-shutdown**: When enabled in `.env`, servers with 0 players for `AUTO_SHUTDOWN_IDLE_MINUTES` are automatically stopped. Player counts and idle timers are shown inline in `!servers`. No extra commands — pure config.
 
 ## Setup
 
@@ -105,6 +107,13 @@ docker load -i server-manager-bot.tar   # on target
 | `SERVER_<NAME>_HOST` | `DEFAULT_HOST` | Per-server host override |
 | `SERVER_<NAME>_PORT` | `DEFAULT_PORT` | Per-server port override |
 | `SERVER_<NAME>_STARTUP_PATTERN` | *none* | Regex to confirm server is "ready" in logs |
+| `SERVER_<NAME>_CRASH_EXIT_CODES` | *none* | Comma-separated exit codes to treat as crashes (e.g. `1,134,139`). Empty = never crash-alert. Unset = all non-zero. |
+| `AUTO_SHUTDOWN_ENABLED` | `false` | Master toggle for auto-shutdown feature |
+| `AUTO_SHUTDOWN_IDLE_MINUTES` | `30` | Minutes of 0 players before auto-shutdown |
+| `AUTO_SHUTDOWN_CHECK_INTERVAL` | `60` | Seconds between player count polls |
+| `SERVER_<NAME>_AUTO_SHUTDOWN` | `AUTO_SHUTDOWN_ENABLED` | Per-server auto-shutdown toggle |
+| `SERVER_<NAME>_QUERY_HOST` | `SERVER_<NAME>_HOST` | Host for SLP player-count queries |
+| `SERVER_<NAME>_QUERY_PORT` | `SERVER_<NAME>_PORT` | Port for SLP player-count queries |
 | `CHECK_INTERVAL` | `10` | Seconds between state polls |
 | `STARTUP_TIMEOUT` | `120` | Max seconds to wait for startup |
 | `STOP_TIMEOUT` | `30` | Seconds before forceful stop |

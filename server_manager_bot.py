@@ -6,17 +6,21 @@ Fully env-configurable — no hardcoded server names, ports, or patterns.
 Manages any set of containers listed in the SERVERS env var.
 
 Commands (prefix: !):
-  !start [name]    – Start a container and notify when its health check passes.
-  !stop [name]     – Gracefully stop a container.
-  !status [name]   – Show status (all servers, or one specific).
-  !restart [name]  – Stop then start a container.
-  !servers          – List all managed containers.
+  !start [name]     – Start a container and notify when its health check passes.
+  !stop [name]      – Gracefully stop a container.
+  !status [name]    – Show status (all servers, or one specific).
+  !restart [name]   – Stop then start a container.
+  !servers          – List all managed containers with player counts.
 
 If only ONE server is configured in SERVERS, the [name] argument is optional.
 
-Background monitoring (every CHECK_INTERVAL seconds):
-  - Crashes: container was running → now stopped with non-zero exit code → 🔴 alert.
-  - External starts: container wasn't running → now running → 🟢 alert.
+Background monitoring:
+  State monitor (every CHECK_INTERVAL s):
+    - Crashes: container was running → now stopped with non-zero exit code → 🔴 alert.
+    - External starts: container wasn't running → now running → 🟢 alert.
+  Auto-shutdown monitor (every AUTO_SHUTDOWN_CHECK_INTERVAL s):
+    - Polls player count via SLP. After AUTO_SHUTDOWN_IDLE_MINUTES of 0 players,
+      the container is gracefully stopped and a 😴 notification is sent.
 """
 
 import asyncio
@@ -32,6 +36,7 @@ import discord
 import docker
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from mcstatus import JavaServer
 
 # ── Config ─────────────────────────────────────────────────────────
 load_dotenv()
@@ -48,6 +53,11 @@ NOTIFY_CHANNEL_ID = int(NOTIFY_CHANNEL_ID_STR)
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "10"))
 STARTUP_TIMEOUT = int(os.getenv("STARTUP_TIMEOUT", "120"))
 STOP_TIMEOUT = int(os.getenv("STOP_TIMEOUT", "30"))
+
+# ── Auto-shutdown config ─────────────────────────────────────────────
+AUTO_SHUTDOWN_ENABLED = os.getenv("AUTO_SHUTDOWN_ENABLED", "false").lower() == "true"
+AUTO_SHUTDOWN_IDLE_MINUTES = int(os.getenv("AUTO_SHUTDOWN_IDLE_MINUTES", "30"))
+AUTO_SHUTDOWN_CHECK_INTERVAL = int(os.getenv("AUTO_SHUTDOWN_CHECK_INTERVAL", "60"))
 
 # ── Logging ────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -70,6 +80,9 @@ class Server:
     port: int = 25565
     startup_pattern: Optional[str] = None  # regex to confirm "ready" in logs
     crash_exit_codes: Optional[set[int]] = None  # None = all non-zero; empty = never
+    auto_shutdown: bool = False  # per-server auto-shutdown toggle
+    query_host: str = "127.0.0.1"  # host for SLP player-count queries
+    query_port: int = 25565  # port for SLP player-count queries
 
 
 def _env_key(container_name: str, suffix: str) -> str:
@@ -108,12 +121,26 @@ def load_servers() -> Dict[str, Server]:
         else:
             crash_codes = {int(x.strip()) for x in crash_codes_raw.split(",") if x.strip()}
 
+        # Auto-shutdown: per-server override, falls back to global toggle
+        auto_shutdown_raw = os.getenv(_env_key(name, "AUTO_SHUTDOWN"))
+        if auto_shutdown_raw is not None:
+            auto_shutdown = auto_shutdown_raw.lower() == "true"
+        else:
+            auto_shutdown = AUTO_SHUTDOWN_ENABLED
+
+        # Query host/port for SLP player-count queries (default: same as HOST/PORT)
+        query_host = os.getenv(_env_key(name, "QUERY_HOST"), host)
+        query_port = int(os.getenv(_env_key(name, "QUERY_PORT"), str(port)))
+
         servers[name] = Server(
             name=name,
             host=host,
             port=port,
             startup_pattern=pattern,
             crash_exit_codes=crash_codes,
+            auto_shutdown=auto_shutdown,
+            query_host=query_host,
+            query_port=query_port,
         )
         log.info(f"Registered server: {name} → {host}:{port}" + (f" pattern={pattern}" if pattern else ""))
 
@@ -181,6 +208,19 @@ def log_matches(name: str, pattern: str, tail: int = 50) -> bool:
         return False
 
 
+async def fetch_player_count(host: str, port: int, timeout: float = 5.0) -> Optional[int]:
+    """Query a Minecraft server via SLP for online player count.
+    
+    Returns None if the server is unreachable or times out.
+    """
+    try:
+        server = await JavaServer.async_lookup(f"{host}:{port}", timeout=timeout)
+        status = await server.async_status()
+        return status.players.online
+    except Exception:
+        return None
+
+
 # ── Bot setup ──────────────────────────────────────────────────────
 
 intents = discord.Intents.default()
@@ -192,6 +232,7 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 # Per-container tracking state
 _startup_flags: Dict[str, bool] = {}  # True while a user-requested start is in progress
 _last_running: Dict[str, bool] = {}   # crash-detection reference
+_zero_player_since: Dict[str, Optional[datetime]] = {}  # when each server first hit 0 players
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -264,15 +305,42 @@ async def notify(message: str, *, color: int = 0x00FF00) -> None:
 
 @bot.command(name="servers")
 async def cmd_servers(ctx: commands.Context) -> None:
-    """List all managed containers."""
+    """List all managed containers with player counts and auto-shutdown status."""
     lines = []
     for s in SERVERS.values():
         running = container_running(s.name)
         icon = "🟢" if running else "🔴"
-        lines.append(f"{icon} **{s.name}** — `{s.host}:{s.port}`")
+
+        # Player count via SLP
+        player_part = ""
+        auto_part = ""
+        if running:
+            count = await fetch_player_count(s.query_host, s.query_port)
+            if count is not None:
+                player_part = f" — `{count}` online"
+            else:
+                player_part = " — SLP unreachable"
+            if s.auto_shutdown:
+                since = _zero_player_since.get(s.name)
+                if since is not None:
+                    elapsed = (datetime.now(timezone.utc) - since).total_seconds()
+                    remaining = AUTO_SHUTDOWN_IDLE_MINUTES * 60 - elapsed
+                    if remaining > 0:
+                        auto_part = f" (idle: {int(remaining / 60)}m)"
+                    else:
+                        auto_part = " (shutting down...)"
+
+        lines.append(f"{icon} **{s.name}** — `{s.host}:{s.port}`{player_part}{auto_part}")
+
+    # Summary line if auto-shutdown is active for any server
+    summary = ""
+    has_auto = any(s.auto_shutdown for s in SERVERS.values())
+    if has_auto:
+        summary = f"\n😴 Auto-shutdown active — idle timeout: `{AUTO_SHUTDOWN_IDLE_MINUTES}m`"
+
     embed = discord.Embed(
         title="📋 Managed Servers",
-        description="\n".join(lines),
+        description="\n".join(lines) + summary,
         color=0x3498DB,
         timestamp=datetime.now(timezone.utc),
     )
@@ -368,7 +436,7 @@ async def cmd_stop(ctx: commands.Context, *, arg: Optional[str] = None) -> None:
 
 @bot.command(name="status")
 async def cmd_status(ctx: commands.Context, *, arg: Optional[str] = None) -> None:
-    """Show status for one or all servers."""
+    """Show status for one or all servers, with player counts."""
     if arg:
         srv = SERVERS.get(arg)
         if srv is None:
@@ -388,6 +456,23 @@ async def cmd_status(ctx: commands.Context, *, arg: Optional[str] = None) -> Non
         if c and c.status == "running":
             port_ok = port_open(srv.host, srv.port)
             line += f" | port {srv.port} {'🟢' if port_ok else '🔴'} | {_uptime_str(srv.name)}"
+
+            # Player count via SLP
+            count = await fetch_player_count(srv.query_host, srv.query_port)
+            if count is not None:
+                line += f" | `{count}` online"
+            else:
+                line += f" | SLP unreachable"
+
+            # Auto-shutdown idle timer
+            if srv.auto_shutdown:
+                since = _zero_player_since.get(srv.name)
+                if since is not None:
+                    elapsed = (datetime.now(timezone.utc) - since).total_seconds()
+                    remaining = AUTO_SHUTDOWN_IDLE_MINUTES * 60 - elapsed
+                    if remaining > 0:
+                        line += f" (idle: {int(remaining / 60)}m)"
+
         elif c and c.status == "exited":
             code = container_exit_code(srv.name)
             line += f" | exit code `{code}`"
@@ -466,6 +551,59 @@ async def _before_monitor() -> None:
     await bot.wait_until_ready()
 
 
+# ── Auto-shutdown monitor ─────────────────────────────────────────
+
+
+@tasks.loop(seconds=AUTO_SHUTDOWN_CHECK_INTERVAL)
+async def auto_shutdown_monitor() -> None:
+    """Poll player counts and shut down idle servers after AUTO_SHUTDOWN_IDLE_MINUTES."""
+    try:
+        for srv in SERVERS.values():
+            if not srv.auto_shutdown:
+                continue
+
+            running = container_running(srv.name)
+            if not running:
+                _zero_player_since[srv.name] = None  # reset timer when stopped
+                continue
+
+            count = await fetch_player_count(srv.query_host, srv.query_port)
+            log.debug(f"Player count {srv.name}: {count}")
+
+            if count is None:
+                continue  # unreachable — don't change timer
+
+            if count == 0:
+                since = _zero_player_since.get(srv.name)
+                if since is None:
+                    _zero_player_since[srv.name] = datetime.now(timezone.utc)
+                    log.info(f"{srv.name}: 0 players — idle timer started ({AUTO_SHUTDOWN_IDLE_MINUTES}m)")
+                else:
+                    elapsed = (datetime.now(timezone.utc) - since).total_seconds()
+                    if elapsed >= AUTO_SHUTDOWN_IDLE_MINUTES * 60:
+                        log.info(f"{srv.name}: idle for {AUTO_SHUTDOWN_IDLE_MINUTES}m — shutting down")
+                        c = get_container(srv.name)
+                        if c:
+                            c.stop(timeout=STOP_TIMEOUT)
+                            _last_running[srv.name] = False
+                            _zero_player_since[srv.name] = None
+                            await notify(
+                                f"😴 **{srv.name}** auto-shutdown after {AUTO_SHUTDOWN_IDLE_MINUTES} minutes with no players.",
+                                color=0xFFA500,
+                            )
+            else:
+                _zero_player_since[srv.name] = None  # players returned — reset timer
+
+        log.debug("Auto-shutdown tick OK")
+    except Exception as exc:
+        log.error(f"Auto-shutdown tick failed: {exc}", exc_info=True)
+
+
+@auto_shutdown_monitor.before_loop
+async def _before_auto_shutdown() -> None:
+    await bot.wait_until_ready()
+
+
 # ── Bot events ─────────────────────────────────────────────────────
 
 
@@ -477,11 +615,21 @@ async def on_ready() -> None:
         running = container_running(srv.name)
         _last_running[srv.name] = running
         _startup_flags[srv.name] = False
-        log.info(f"  {srv.name}: {'running' if running else 'stopped'}")
+        _zero_player_since[srv.name] = None
+        log.info(f"  {srv.name}: {'running' if running else 'stopped'}"
+                 f"{' (auto-shutdown enabled)' if srv.auto_shutdown else ''}")
 
     if not state_monitor.is_running():
         state_monitor.start()
     log.info(f"State monitor started (every {CHECK_INTERVAL}s).")
+
+    if not auto_shutdown_monitor.is_running():
+        auto_shutdown_monitor.start()
+    has_auto = any(s.auto_shutdown for s in SERVERS.values())
+    if has_auto:
+        log.info(f"Auto-shutdown monitor started (every {AUTO_SHUTDOWN_CHECK_INTERVAL}s, idle timeout: {AUTO_SHUTDOWN_IDLE_MINUTES}m)")
+    else:
+        log.info("Auto-shutdown monitor running but no servers have it enabled.")
 
 
 # ── Entry point ────────────────────────────────────────────────────
