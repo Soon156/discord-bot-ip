@@ -27,7 +27,7 @@ Polls every `CHECK_INTERVAL` seconds (default: 10s).
 
 ## Security
 
-- **Who can control servers:** `!start`, `!stop` and `!restart` need a role listed in `ALLOWED_ROLE_IDS` or a user listed in `ALLOWED_USER_IDS`. If both are empty, only members with the **Manage Server** permission can use them. Once either is set, that list alone decides.
+- **Who can control servers:** `!start`, `!stop` and `!restart` need a role listed in `ALLOWED_ROLE_IDS` or a user listed in `ALLOWED_USER_IDS`. If both are empty, only members with the **Manage Server** permission can use them. Once either is set, that list alone decides. Set `ALLOW_EVERYONE=true` to let every member of your Discord server control the servers instead; it overrides both lists.
 - **Where commands work:** only in the Discord server that owns `NOTIFY_CHANNEL_ID`. DMs and other servers are ignored. Any member there can use `!status` and `!servers`, which show the configured host and port.
 - **Docker socket:** the bot mounts `/var/run/docker.sock`, which is equivalent to **root access on the host**. Run only an image you trust, and keep `DISCORD_TOKEN` secret.
 - Turn off **Public Bot** in the Discord Developer Portal so others can't invite your bot.
@@ -47,6 +47,7 @@ DISCORD_TOKEN=your_bot_token_here
 NOTIFY_CHANNEL_ID=1234567890123456789
 ALLOWED_ROLE_IDS=
 ALLOWED_USER_IDS=
+ALLOW_EVERYONE=false
 
 SERVERS=cobbleverse,minecraft
 DEFAULT_HOST=host.docker.internal
@@ -143,6 +144,7 @@ DEFAULT_HOST=host.docker.internal
 | `NOTIFY_CHANNEL_ID` | *required* | Discord channel ID for notifications |
 | `ALLOWED_ROLE_IDS` | *empty* | Comma-separated role IDs that may start/stop/restart |
 | `ALLOWED_USER_IDS` | *empty* | Comma-separated user IDs that may start/stop/restart |
+| `ALLOW_EVERYONE` | `false` | `true` lets every member of the Discord server start/stop/restart |
 | `SERVERS` | *required* | Comma-separated container names (e.g. `cobbleverse,minecraft`) |
 | `DEFAULT_HOST` | `host.docker.internal` | Fallback host for port checks |
 | `DEFAULT_PORT` | `25565` | Fallback port for port checks |

@@ -18,6 +18,7 @@ Access control:
   Commands only work in the Discord server that owns NOTIFY_CHANNEL_ID (never in DMs).
   !start / !stop / !restart also need a role in ALLOWED_ROLE_IDS or a user in
   ALLOWED_USER_IDS. If both are empty, the "Manage Server" permission is required.
+  ALLOW_EVERYONE=true lifts this for every member of that Discord server.
 
 Background monitoring:
   State monitor (every CHECK_INTERVAL s):
@@ -66,6 +67,8 @@ def _parse_ids(var: str) -> frozenset[int]:
 # Who may start/stop/restart. Both empty = members with "Manage Server".
 ALLOWED_ROLE_IDS = _parse_ids("ALLOWED_ROLE_IDS")
 ALLOWED_USER_IDS = _parse_ids("ALLOWED_USER_IDS")
+# Opt-in: any member of the home Discord server may control servers. Overrides the lists.
+ALLOW_EVERYONE = os.getenv("ALLOW_EVERYONE", "false").strip().lower() == "true"
 
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "10"))
 STARTUP_TIMEOUT = int(os.getenv("STARTUP_TIMEOUT", "120"))
@@ -278,6 +281,8 @@ async def _home_guild_only(ctx: commands.Context) -> bool:
 
 
 def _may_control(member: discord.Member) -> bool:
+    if ALLOW_EVERYONE:
+        return True
     if not ALLOWED_ROLE_IDS and not ALLOWED_USER_IDS:
         return member.guild_permissions.manage_guild
     return member.id in ALLOWED_USER_IDS or any(r.id in ALLOWED_ROLE_IDS for r in member.roles)
@@ -722,6 +727,9 @@ async def on_ready() -> None:
 
     if bot.get_channel(NOTIFY_CHANNEL_ID) is None:
         log.error(f"Channel {NOTIFY_CHANNEL_ID} not found: all commands will be ignored")
+
+    if ALLOW_EVERYONE:
+        log.warning("ALLOW_EVERYONE is on: any member can start, stop and restart servers")
 
     if state_monitor.is_running():
         return  # reconnect: keep the state we already track

@@ -12,6 +12,7 @@ import pytest
 os.environ.update(DISCORD_TOKEN="x", NOTIFY_CHANNEL_ID="1", SERVERS="mc")
 for _var in ("ALLOWED_ROLE_IDS", "ALLOWED_USER_IDS"):
     os.environ[_var] = ""
+os.environ["ALLOW_EVERYONE"] = ""  # set, so a local .env can't switch it on
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with mock.patch.object(docker, "from_env"):
     import server_manager_bot as b
@@ -57,6 +58,17 @@ def test_allowlist_by_role_or_user(monkeypatch):
     assert b._may_control(member(roles=[7]))
     assert b._may_control(member(user_id=9))
     assert not b._may_control(member(manage=True))
+
+
+def test_allow_everyone_is_opt_in_and_members_only(ctx, monkeypatch):
+    assert b.ALLOW_EVERYONE is False
+    monkeypatch.setattr(b, "ALLOW_EVERYONE", True)
+    monkeypatch.setattr(b, "ALLOWED_USER_IDS", frozenset({9}))
+    ctx.author = member()
+    assert asyncio.run(b._control_check(ctx))
+    ctx.author = mock.MagicMock(spec=discord.User)  # not a member of the server
+    with pytest.raises(b.NotAuthorized):
+        asyncio.run(b._control_check(ctx))
 
 
 def test_only_control_commands_are_restricted(ctx):
