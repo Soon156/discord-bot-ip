@@ -14,6 +14,11 @@ Commands (prefix: !):
 
 If only ONE server is configured in SERVERS, the [name] argument is optional.
 
+Access control:
+  Commands only work in the Discord server that owns NOTIFY_CHANNEL_ID (never in DMs).
+  !start / !stop / !restart also need a role in ALLOWED_ROLE_IDS or a user in
+  ALLOWED_USER_IDS. If both are empty, the "Manage Server" permission is required.
+
 Background monitoring:
   State monitor (every CHECK_INTERVAL s):
     - Crashes: container was running → now stopped with non-zero exit code → 🔴 alert.
@@ -24,13 +29,14 @@ Background monitoring:
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import AsyncIterator, Dict, Optional
 
 import discord
 import docker
@@ -49,6 +55,17 @@ NOTIFY_CHANNEL_ID_STR = os.getenv("NOTIFY_CHANNEL_ID")
 if not NOTIFY_CHANNEL_ID_STR:
     raise RuntimeError("NOTIFY_CHANNEL_ID not set")
 NOTIFY_CHANNEL_ID = int(NOTIFY_CHANNEL_ID_STR)
+
+
+
+def _parse_ids(var: str) -> frozenset[int]:
+    """Parse a comma-separated env var of Discord IDs."""
+    return frozenset(int(x.strip()) for x in os.getenv(var, "").split(",") if x.strip())
+
+
+# Who may start/stop/restart. Both empty = members with "Manage Server".
+ALLOWED_ROLE_IDS = _parse_ids("ALLOWED_ROLE_IDS")
+ALLOWED_USER_IDS = _parse_ids("ALLOWED_USER_IDS")
 
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "10"))
 STARTUP_TIMEOUT = int(os.getenv("STARTUP_TIMEOUT", "120"))
@@ -152,6 +169,7 @@ log.info(f"Managing {len(SERVERS)} server(s): {list(SERVERS.keys())}")
 
 
 # ── Docker client ──────────────────────────────────────────────────
+# These helpers block. Call them from async code via asyncio.to_thread().
 
 docker_client = docker.from_env()
 
@@ -227,15 +245,80 @@ intents = discord.Intents.default()
 intents.guilds = True
 intents.messages = True
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents,
+    help_command=None,
+    allowed_mentions=discord.AllowedMentions.none(),  # echoed input must never ping
+)
 
 # Per-container tracking state
-_startup_flags: Dict[str, bool] = {}  # True while a user-requested start is in progress
+_busy: set[str] = set()  # servers the bot itself is starting or stopping right now
 _last_running: Dict[str, bool] = {}   # crash-detection reference
 _zero_player_since: Dict[str, Optional[datetime]] = {}  # when each server first hit 0 players
 
 
+# ── Access control ─────────────────────────────────────────────────
+
+
+class NotAuthorized(commands.CheckFailure):
+    """The member may not control servers."""
+
+
+@bot.check
+async def _home_guild_only(ctx: commands.Context) -> bool:
+    """Ignore DMs and any Discord server other than the notify channel's."""
+    channel = bot.get_channel(NOTIFY_CHANNEL_ID)
+    home = getattr(channel, "guild", None)
+    return home is not None and ctx.guild is not None and ctx.guild.id == home.id
+
+
+def _may_control(member: discord.Member) -> bool:
+    if not ALLOWED_ROLE_IDS and not ALLOWED_USER_IDS:
+        return member.guild_permissions.manage_guild
+    return member.id in ALLOWED_USER_IDS or any(r.id in ALLOWED_ROLE_IDS for r in member.roles)
+
+
+async def _control_check(ctx: commands.Context) -> bool:
+    # Outside a guild the author is a plain User with no roles or permissions.
+    if not isinstance(ctx.author, discord.Member) or not _may_control(ctx.author):
+        raise NotAuthorized()
+    return True
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, NotAuthorized):
+        await ctx.send("⛔ You don't have permission to control servers.")
+    elif isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
+        return  # not ours, or not our Discord server
+    else:
+        log.error(f"Command {ctx.command} failed: {error}", exc_info=error)
+        await ctx.send("❌ Something went wrong. Check the bot logs.")
+
+
 # ── Helpers ────────────────────────────────────────────────────────
+
+
+@contextlib.asynccontextmanager
+async def _operation(name: str) -> AsyncIterator[None]:
+    """Mark a server busy so the monitors ignore state changes the bot itself causes."""
+    _busy.add(name)
+    try:
+        yield
+    finally:
+        _zero_player_since[name] = None  # a fresh start gets a fresh idle timer
+        try:
+            _last_running[name] = await asyncio.to_thread(container_running, name)
+        finally:
+            _busy.discard(name)
+
+
+async def _reject_if_busy(ctx: commands.Context, srv: Server) -> bool:
+    if srv.name in _busy:
+        await ctx.send(f"⏳ **{srv.name}** is already starting or stopping.")
+        return True
+    return False
 
 
 def _resolve_server(ctx: commands.Context, arg: Optional[str] = None) -> Optional[Server]:
@@ -308,7 +391,7 @@ async def cmd_servers(ctx: commands.Context) -> None:
     """List all managed containers with player counts and auto-shutdown status."""
     lines = []
     for s in SERVERS.values():
-        running = container_running(s.name)
+        running = await asyncio.to_thread(container_running, s.name)
         icon = "🟢" if running else "🔴"
 
         # Player count via SLP
@@ -348,17 +431,27 @@ async def cmd_servers(ctx: commands.Context) -> None:
 
 
 @bot.command(name="start")
+@commands.check(_control_check)
 async def cmd_start(ctx: commands.Context, *, arg: Optional[str] = None) -> None:
     """Start a server and wait for it to become ready."""
     srv = _resolve_server(ctx, arg)
     if srv is None:
         return
 
-    if container_running(srv.name):
-        await ctx.send(f"✅ **{srv.name}** is already running. {_uptime_str(srv.name)}")
+    if await _reject_if_busy(ctx, srv):
         return
 
-    c = get_container(srv.name)
+    async with _operation(srv.name):
+        await _start_server(ctx, srv)
+
+
+async def _start_server(ctx: commands.Context, srv: Server) -> None:
+    """Start the container and wait until ready. Caller must hold _operation()."""
+    if await asyncio.to_thread(container_running, srv.name):
+        await ctx.send(f"✅ **{srv.name}** is already running. {await asyncio.to_thread(_uptime_str, srv.name)}")
+        return
+
+    c = await asyncio.to_thread(get_container, srv.name)
     if c is None:
         await ctx.send(f"❌ Container `{srv.name}` not found on this host.")
         return
@@ -366,72 +459,77 @@ async def cmd_start(ctx: commands.Context, *, arg: Optional[str] = None) -> None
     await ctx.send(f"🚀 Starting **{srv.name}**…")
 
     try:
-        c.start()
+        await asyncio.to_thread(c.start)
     except docker.errors.APIError as exc:
         await ctx.send(f"❌ Failed to start `{srv.name}`: `{exc}`")
         log.error(f"docker start {srv.name}: {exc}")
         return
 
-    _startup_flags[srv.name] = True
     await ctx.send(f"⏳ Waiting for **{srv.name}** to finish loading…")
 
     # Phase 1: wait for port
     deadline = asyncio.get_event_loop().time() + STARTUP_TIMEOUT
     port_ready = False
     while asyncio.get_event_loop().time() < deadline:
-        if port_open(srv.host, srv.port):
+        if await asyncio.to_thread(port_open, srv.host, srv.port):
             port_ready = True
             break
         await asyncio.sleep(5)
 
     if not port_ready:
-        _startup_flags[srv.name] = False
         await ctx.send(f"⚠️ **{srv.name}** started but port `{srv.port}` not open after {STARTUP_TIMEOUT}s.")
         return
 
     # Phase 2: wait for startup_pattern in logs (if configured)
     if srv.startup_pattern:
         for _ in range(int(STARTUP_TIMEOUT / 5)):
-            if log_matches(srv.name, srv.startup_pattern):
+            if await asyncio.to_thread(log_matches, srv.name, srv.startup_pattern):
                 break
             await asyncio.sleep(5)
         else:
-            _startup_flags[srv.name] = False
             await ctx.send(f"🟡 **{srv.name}** port is open but startup pattern not yet seen in logs.")
             return
 
-    _startup_flags[srv.name] = False
-    _last_running[srv.name] = True  # prevent monitor from re-firing
-    uptime = _uptime_str(srv.name)
+    uptime = await asyncio.to_thread(_uptime_str, srv.name)
     await ctx.send(f"🟢 **{srv.name}** is ready! {uptime}")
 
 
 @bot.command(name="stop")
+@commands.check(_control_check)
 async def cmd_stop(ctx: commands.Context, *, arg: Optional[str] = None) -> None:
     """Gracefully stop a server."""
     srv = _resolve_server(ctx, arg)
     if srv is None:
         return
 
-    if not container_running(srv.name):
-        await ctx.send(f"⏹️ **{srv.name}** is already stopped.")
+    if await _reject_if_busy(ctx, srv):
         return
 
-    c = get_container(srv.name)
-    if c is None:
-        await ctx.send(f"❌ Container `{srv.name}` not found.")
-        return
+    async with _operation(srv.name):
+        c = await asyncio.to_thread(get_container, srv.name)
+        if c is None:
+            await ctx.send(f"❌ Container `{srv.name}` not found.")
+            return
+        if c.status != "running":
+            await ctx.send(f"⏹️ **{srv.name}** is already stopped.")
+            return
 
-    await ctx.send(f"⏹️ Stopping **{srv.name}**…")
+        await ctx.send(f"⏹️ Stopping **{srv.name}**…")
+        if await _stop_container(ctx, srv, c):
+            await ctx.send(f"✅ **{srv.name}** stopped.")
 
+
+async def _stop_container(
+    ctx: commands.Context, srv: Server, c: docker.models.containers.Container
+) -> bool:
+    """Stop a container, reporting failure to the channel. Caller must hold _operation()."""
     try:
-        c.stop(timeout=STOP_TIMEOUT)
+        await asyncio.to_thread(c.stop, timeout=STOP_TIMEOUT)
     except docker.errors.APIError as exc:
         await ctx.send(f"❌ Failed to stop `{srv.name}`: `{exc}`")
-        return
-
-    _last_running[srv.name] = False  # prevent monitor from re-firing
-    await ctx.send(f"✅ **{srv.name}** stopped.")
+        log.error(f"docker stop {srv.name}: {exc}")
+        return False
+    return True
 
 
 @bot.command(name="status")
@@ -447,15 +545,17 @@ async def cmd_status(ctx: commands.Context, *, arg: Optional[str] = None) -> Non
         targets = list(SERVERS.values())
 
     lines = []
+    all_running = True
     for srv in targets:
-        c = get_container(srv.name)
+        c = await asyncio.to_thread(get_container, srv.name)
         status_str = c.status if c else "not found"
+        all_running = all_running and status_str == "running"
         icon = "🟢" if (c and c.status == "running") else "🔴"
         line = f"{icon} **{srv.name}** — `{status_str}`"
 
         if c and c.status == "running":
-            port_ok = port_open(srv.host, srv.port)
-            line += f" | port {srv.port} {'🟢' if port_ok else '🔴'} | {_uptime_str(srv.name)}"
+            port_ok = await asyncio.to_thread(port_open, srv.host, srv.port)
+            line += f" | port {srv.port} {'🟢' if port_ok else '🔴'} | {await asyncio.to_thread(_uptime_str, srv.name)}"
 
             # Player count via SLP
             count = await fetch_player_count(srv.query_host, srv.query_port)
@@ -474,7 +574,7 @@ async def cmd_status(ctx: commands.Context, *, arg: Optional[str] = None) -> Non
                         line += f" (idle: {int(remaining / 60)}m)"
 
         elif c and c.status == "exited":
-            code = container_exit_code(srv.name)
+            code = await asyncio.to_thread(container_exit_code, srv.name)
             line += f" | exit code `{code}`"
 
         lines.append(line)
@@ -482,31 +582,31 @@ async def cmd_status(ctx: commands.Context, *, arg: Optional[str] = None) -> Non
     embed = discord.Embed(
         title="🖥️ Server Status",
         description="\n".join(lines),
-        color=0x2ECC71 if all(c and c.status == "running" for c in (get_container(s.name) for s in targets) if c) else 0xE74C3C,
+        color=0x2ECC71 if all_running else 0xE74C3C,
         timestamp=datetime.now(timezone.utc),
     )
     await ctx.send(embed=embed)
 
 
 @bot.command(name="restart")
+@commands.check(_control_check)
 async def cmd_restart(ctx: commands.Context, *, arg: Optional[str] = None) -> None:
     """Stop then start a server."""
     srv = _resolve_server(ctx, arg)
     if srv is None:
         return
 
-    await ctx.send(f"🔄 Restarting **{srv.name}**…")
+    if await _reject_if_busy(ctx, srv):
+        return
 
-    c = get_container(srv.name)
-    if c is not None and c.status == "running":
-        try:
-            c.stop(timeout=STOP_TIMEOUT)
-        except docker.errors.APIError as exc:
-            await ctx.send(f"❌ Failed to stop `{srv.name}`: `{exc}`")
-            return
-        await asyncio.sleep(3)
-
-    await cmd_start(ctx, arg=srv.name)
+    async with _operation(srv.name):
+        await ctx.send(f"🔄 Restarting **{srv.name}**…")
+        c = await asyncio.to_thread(get_container, srv.name)
+        if c is not None and c.status == "running":
+            if not await _stop_container(ctx, srv, c):
+                return
+            await asyncio.sleep(3)
+        await _start_server(ctx, srv)
 
 
 # ── Background monitor ─────────────────────────────────────────────
@@ -517,13 +617,18 @@ async def state_monitor() -> None:
     """Watch all managed containers for unexpected state changes."""
     try:
         for srv in SERVERS.values():
-            running = container_running(srv.name)
+            if srv.name in _busy:
+                continue
+            running = await asyncio.to_thread(container_running, srv.name)
+            if srv.name in _busy:
+                continue  # an operation began while we were asking Docker
             was_running = _last_running.get(srv.name, False)
-            in_startup = _startup_flags.get(srv.name, False)
+
+            _last_running[srv.name] = running
 
             # Crash detection
-            if was_running and not running and not in_startup:
-                code = container_exit_code(srv.name)
+            if was_running and not running:
+                code = await asyncio.to_thread(container_exit_code, srv.name)
                 if _is_crash(srv, code):
                     await notify(
                         f"🔴 **{srv.name}** crashed!\n"
@@ -533,13 +638,11 @@ async def state_monitor() -> None:
                     )
 
             # External startup
-            if not was_running and running and not in_startup:
+            if not was_running and running:
                 await notify(
-                    f"🟢 **{srv.name}** detected as running. {_uptime_str(srv.name)}",
+                    f"🟢 **{srv.name}** detected as running. {await asyncio.to_thread(_uptime_str, srv.name)}",
                     color=0x00FF00,
                 )
-
-            _last_running[srv.name] = running
 
         log.debug(f"Monitor tick OK — { {n: 'up' if _last_running.get(n) else 'down' for n in SERVERS} }")
     except Exception as exc:
@@ -559,10 +662,10 @@ async def auto_shutdown_monitor() -> None:
     """Poll player counts and shut down idle servers after AUTO_SHUTDOWN_IDLE_MINUTES."""
     try:
         for srv in SERVERS.values():
-            if not srv.auto_shutdown:
+            if not srv.auto_shutdown or srv.name in _busy:
                 continue
 
-            running = container_running(srv.name)
+            running = await asyncio.to_thread(container_running, srv.name)
             if not running:
                 _zero_player_since[srv.name] = None  # reset timer when stopped
                 continue
@@ -582,15 +685,17 @@ async def auto_shutdown_monitor() -> None:
                     elapsed = (datetime.now(timezone.utc) - since).total_seconds()
                     if elapsed >= AUTO_SHUTDOWN_IDLE_MINUTES * 60:
                         log.info(f"{srv.name}: idle for {AUTO_SHUTDOWN_IDLE_MINUTES}m — shutting down")
-                        c = get_container(srv.name)
-                        if c:
-                            c.stop(timeout=STOP_TIMEOUT)
-                            _last_running[srv.name] = False
-                            _zero_player_since[srv.name] = None
-                            await notify(
-                                f"😴 **{srv.name}** auto-shutdown after {AUTO_SHUTDOWN_IDLE_MINUTES} minutes with no players.",
-                                color=0xFFA500,
-                            )
+                        if srv.name in _busy:
+                            continue
+                        async with _operation(srv.name):
+                            c = await asyncio.to_thread(get_container, srv.name)
+                            if c is None:
+                                continue
+                            await asyncio.to_thread(c.stop, timeout=STOP_TIMEOUT)
+                        await notify(
+                            f"😴 **{srv.name}** auto-shutdown after {AUTO_SHUTDOWN_IDLE_MINUTES} minutes with no players.",
+                            color=0xFFA500,
+                        )
             else:
                 _zero_player_since[srv.name] = None  # players returned — reset timer
 
@@ -611,16 +716,20 @@ async def _before_auto_shutdown() -> None:
 async def on_ready() -> None:
     log.info(f"Logged in as {bot.user} (ID: {bot.user.id})")
 
+    if bot.get_channel(NOTIFY_CHANNEL_ID) is None:
+        log.error(f"Channel {NOTIFY_CHANNEL_ID} not found: all commands will be ignored")
+
+    if state_monitor.is_running():
+        return  # reconnect: keep the state we already track
+
     for srv in SERVERS.values():
-        running = container_running(srv.name)
+        running = await asyncio.to_thread(container_running, srv.name)
         _last_running[srv.name] = running
-        _startup_flags[srv.name] = False
         _zero_player_since[srv.name] = None
         log.info(f"  {srv.name}: {'running' if running else 'stopped'}"
                  f"{' (auto-shutdown enabled)' if srv.auto_shutdown else ''}")
 
-    if not state_monitor.is_running():
-        state_monitor.start()
+    state_monitor.start()
     log.info(f"State monitor started (every {CHECK_INTERVAL}s).")
 
     if not auto_shutdown_monitor.is_running():
