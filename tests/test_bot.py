@@ -148,3 +148,10 @@ def test_status_and_servers_render(container, ctx, monkeypatch):
     asyncio.run(b.cmd_status.callback(ctx))
     asyncio.run(b.cmd_servers.callback(ctx))
     assert all("`3` online" in c.kwargs["embed"].description for c in ctx.send.call_args_list)
+
+
+def test_startup_pattern_ignores_previous_runs(container):
+    container.logs.return_value = b"Done (1.0s)!"
+    assert b.log_matches("mc", r"Done \([0-9.]+s\)!")
+    started = b.container_started_at("mc").timestamp()
+    container.logs.assert_called_once_with(since=started)

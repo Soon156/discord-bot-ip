@@ -214,12 +214,16 @@ def port_open(host: str, port: int, timeout: float = 3.0) -> bool:
         return False
 
 
-def log_matches(name: str, pattern: str, tail: int = 50) -> bool:
+def log_matches(name: str, pattern: str) -> bool:
+    """Search the logs of the current run only; Docker keeps those of earlier runs too."""
     c = get_container(name)
     if c is None:
         return False
+    started = container_started_at(name)
+    if started is None:
+        return False
     try:
-        logs = c.logs(tail=tail).decode("utf-8", errors="replace")
+        logs = c.logs(since=started.timestamp()).decode("utf-8", errors="replace")
         return bool(re.search(pattern, logs))
     except Exception as exc:
         log.warning(f"Failed to read logs for {name}: {exc}")
